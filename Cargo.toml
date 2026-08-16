@@ -1,0 +1,29 @@
+[package]
+name = "valkey-tenant-memory"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Real-time per-prefix memory accounting for Valkey"
+repository = "https://github.com/vitarb/valkey-tenant-memory"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["min-valkey-compatibility-version-8-0"]
+min-valkey-compatibility-version-8-0 = ["valkey-module/min-valkey-compatibility-version-8-0"]
+
+[dependencies]
+base64 = "0.22"
+linkme = "0.3"
+valkey-module = { version = "0.1.12", default-features = false }
+valkey-module-macros = "0.1.12"
+
+[dev-dependencies]
+proptest = "1.7"
+valkey-module = { version = "0.1.12", default-features = false, features = ["test-shims"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
