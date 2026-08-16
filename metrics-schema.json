@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "source_command": "TENANTMEM.SCRAPE",
+  "tenant_tag": "tenant_prefix_b64",
+  "counter_reset_identity": [
+    "stats_epoch",
+    "tenant_generation"
+  ],
+  "pagination_identity": [
+    "schema_version",
+    "stats_epoch",
+    "generation",
+    "registry_hash"
+  ],
+  "metadata_only": [
+    "schema_version",
+    "stats_epoch",
+    "generation",
+    "registry_hash",
+    "tenant_generation"
+  ],
+  "metrics": [
+    {
+      "scope": "global",
+      "source": "state",
+      "transform": "1 when ready, otherwise 0",
+      "type": "gauge",
+      "unit": "state",
+      "datadog": "valkey.tenant_memory.healthy",
+      "openmetrics": "valkey_tenant_memory_healthy"
+    },
+    {
+      "scope": "global",
+      "source": "tenant_count",
+      "type": "gauge",
+      "unit": "tenant",
+      "datadog": "valkey.tenant_memory.tenant_count",
+      "openmetrics": "valkey_tenant_memory_tenant_count"
+    },
+    {
+      "scope": "global",
+      "source": "total_bytes",
+      "type": "gauge",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.total_bytes",
+      "openmetrics": "valkey_tenant_memory_total_bytes"
+    },
+    {
+      "scope": "global",
+      "source": "total_keys",
+      "type": "gauge",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.total_keys",
+      "openmetrics": "valkey_tenant_memory_total_keys"
+    },
+    {
+      "scope": "global",
+      "source": "unmatched_bytes",
+      "type": "gauge",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.unmatched_bytes",
+      "openmetrics": "valkey_tenant_memory_unmatched_bytes"
+    },
+    {
+      "scope": "global",
+      "source": "unmatched_keys",
+      "type": "gauge",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.unmatched_keys",
+      "openmetrics": "valkey_tenant_memory_unmatched_keys"
+    },
+    {
+      "scope": "global",
+      "source": "events_total",
+      "type": "counter",
+      "unit": "event",
+      "datadog": "valkey.tenant_memory.events_total",
+      "openmetrics": "valkey_tenant_memory_events_total"
+    },
+    {
+      "scope": "global",
+      "source": "errors_total",
+      "type": "counter",
+      "unit": "error",
+      "datadog": "valkey.tenant_memory.errors_total",
+      "openmetrics": "valkey_tenant_memory_errors_total"
+    },
+    {
+      "scope": "global",
+      "source": "discarded_drift_bytes_total",
+      "type": "counter",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.discarded_drift_bytes_total",
+      "openmetrics": "valkey_tenant_memory_discarded_drift_bytes_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "bytes",
+      "type": "gauge",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.bytes",
+      "openmetrics": "valkey_tenant_memory_bytes"
+    },
+    {
+      "scope": "tenant",
+      "source": "keys",
+      "type": "gauge",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.keys",
+      "openmetrics": "valkey_tenant_memory_keys"
+    },
+    {
+      "scope": "tenant",
+      "source": "peak_bytes",
+      "type": "gauge",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.peak_bytes",
+      "openmetrics": "valkey_tenant_memory_peak_bytes"
+    },
+    {
+      "scope": "tenant",
+      "source": "peak_keys",
+      "type": "gauge",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.peak_keys",
+      "openmetrics": "valkey_tenant_memory_peak_keys"
+    },
+    {
+      "scope": "tenant",
+      "source": "memory_increase_bytes_total",
+      "type": "counter",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.memory_increase_bytes_total",
+      "openmetrics": "valkey_tenant_memory_memory_increase_bytes_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "memory_decrease_bytes_total",
+      "type": "counter",
+      "unit": "byte",
+      "datadog": "valkey.tenant_memory.memory_decrease_bytes_total",
+      "openmetrics": "valkey_tenant_memory_memory_decrease_bytes_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "key_count_increase_total",
+      "type": "counter",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.key_count_increase_total",
+      "openmetrics": "valkey_tenant_memory_key_count_increase_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "key_count_decrease_total",
+      "type": "counter",
+      "unit": "key",
+      "datadog": "valkey.tenant_memory.key_count_decrease_total",
+      "openmetrics": "valkey_tenant_memory_key_count_decrease_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "memory_change_events_total",
+      "type": "counter",
+      "unit": "event",
+      "datadog": "valkey.tenant_memory.memory_change_events_total",
+      "openmetrics": "valkey_tenant_memory_memory_change_events_total"
+    },
+    {
+      "scope": "tenant",
+      "source": "accounting_errors_total",
+      "type": "counter",
+      "unit": "error",
+      "datadog": "valkey.tenant_memory.accounting_errors_total",
+      "openmetrics": "valkey_tenant_memory_accounting_errors_total"
+    }
+  ]
+}

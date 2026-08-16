@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import json
 import os
 import socket
 import subprocess
@@ -20,9 +21,12 @@ class ResponseError(RuntimeError):
 
 
 class Client:
-    def __init__(self, port: int):
+    def __init__(self, port: int, protocol: int = 2):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=5)
         self.file = self.socket.makefile("rb")
+        if protocol == 3:
+            hello = self.command("HELLO", 3)
+            assert isinstance(hello, dict), hello
 
     def close(self) -> None:
         self.file.close()
@@ -63,10 +67,29 @@ class Client:
             if length == -1:
                 return None
             return [self._read() for _ in range(length)]
+        if marker == b"%":
+            length = int(self._line())
+            return {self._read(): self._read() for _ in range(length)}
+        if marker == b"~":
+            length = int(self._line())
+            return [self._read() for _ in range(length)]
+        if marker == b"_":
+            assert self._line() == b""
+            return None
+        if marker == b"#":
+            value = self._line()
+            assert value in (b"t", b"f")
+            return value == b"t"
+        if marker == b",":
+            return float(self._line())
+        if marker == b"(":
+            return int(self._line())
         raise ValueError(f"unsupported RESP marker {marker!r}")
 
 
-def map_reply(reply: list) -> dict[bytes, object]:
+def map_reply(reply: list | dict) -> dict[bytes, object]:
+    if isinstance(reply, dict):
+        return reply
     assert len(reply) % 2 == 0, reply
     return dict(zip(reply[::2], reply[1::2]))
 
@@ -140,8 +163,8 @@ class Server:
             self.process.kill()
             raise TimeoutError("Valkey did not become ready")
 
-    def client(self) -> Client:
-        return Client(self.port)
+    def client(self, protocol: int = 2) -> Client:
+        return Client(self.port, protocol)
 
     def stop(self, save: bool = False) -> None:
         if self.process.poll() is None:
@@ -162,6 +185,26 @@ def expect_error(fragment: str, operation) -> None:
         raise AssertionError(f"expected error containing {fragment!r}")
 
 
+def validate_metric_manifest() -> None:
+    project = Path(__file__).parent.parent
+    manifest = json.loads((project / "metrics-schema.json").read_text())
+    contract = json.loads((Path(__file__).parent / "fixtures" / "scrape-resp3.json").read_text())
+    global_fields = set(contract["scrape_fields"])
+    tenant_fields = set(contract["tenant_fields"])
+    assert manifest["schema_version"] == contract["schema_version"]
+    assert manifest["tenant_tag"] == "tenant_prefix_b64"
+    assert not set(manifest["metadata_only"]) & {manifest["tenant_tag"]}
+    for metric in manifest["metrics"]:
+        available = global_fields if metric["scope"] == "global" else tenant_fields
+        assert metric["source"] in available
+        assert metric["datadog"].startswith("valkey.tenant_memory.")
+        assert metric["openmetrics"].startswith("valkey_tenant_memory_")
+        if metric["type"] == "counter":
+            assert metric["source"].endswith("_total")
+            assert metric["datadog"].endswith("_total")
+            assert metric["openmetrics"].endswith("_total")
+
+
 def usage(client: Client, prefix: bytes, db: int | str = "ALL") -> dict[bytes, object]:
     return map_reply(client.command("TENANTMEM.USAGE", prefix, "DB", db))
 
@@ -172,6 +215,25 @@ def unmatched(client: Client, db: int | str = "ALL") -> dict[bytes, object]:
 
 def status(client: Client) -> dict[bytes, object]:
     return map_reply(client.command("TENANTMEM.STATUS"))
+
+
+def stats(client: Client, prefix: bytes) -> dict[bytes, object]:
+    return map_reply(client.command("TENANTMEM.STATS", prefix))
+
+
+def scrape(
+    client: Client, cursor: int, count: int | None = None, generation: int | None = None
+) -> dict[bytes, object]:
+    command: list[str | int] = ["TENANTMEM.SCRAPE", cursor]
+    if count is not None:
+        command.extend(("COUNT", count))
+    if generation is not None:
+        command.extend(("GENERATION", generation))
+    return map_reply(client.command(*command))
+
+
+def scrape_tenants(reply: dict[bytes, object]) -> list[dict[bytes, object]]:
+    return [map_reply(row) for row in reply[b"tenants"]]
 
 
 def scan_keys(client: Client, prefix: bytes, db: int = 0) -> list[bytes]:
@@ -209,12 +271,53 @@ def exercise_live_accounting(server: Server, prefixes: list[bytes]) -> None:
     assert client.command("CONFIG", "SET", "tenantmem.prefixes", encoded) == "OK"
     assert map_reply(client.command("CONFIG", "GET", "tenantmem.prefixes"))[b"tenantmem.prefixes"] == encoded.encode()
 
+    initial_stats = stats(client, prefixes[0])
+    initial_generation = initial_stats[b"generation"]
+    initial_tenant_generation = initial_stats[b"tenant_generation"]
+    assert initial_stats[b"schema_version"] == 1
+    assert len(initial_stats[b"stats_epoch"]) == 32
+    assert all(chr(byte) in "0123456789abcdef" for byte in initial_stats[b"stats_epoch"])
+    assert initial_stats[b"prefix_b64"] == encode_prefixes([prefixes[0]]).encode()
+    assert client.command("CONFIG", "SET", "tenantmem.prefixes", encoded) == "OK"
+    assert stats(client, prefixes[0])[b"generation"] == initial_generation
+
+    transient = b"tenant-transient:"
+    expanded = [*prefixes, transient]
+    assert client.command("CONFIG", "SET", "tenantmem.prefixes", encode_prefixes(expanded)) == "OK"
+    expanded_generation = stats(client, transient)[b"tenant_generation"]
+    assert stats(client, prefixes[0])[b"tenant_generation"] == initial_tenant_generation
+    assert client.command("CONFIG", "SET", "tenantmem.prefixes", encoded) == "OK"
+    assert client.command("CONFIG", "SET", "tenantmem.prefixes", encode_prefixes(expanded)) == "OK"
+    assert stats(client, transient)[b"tenant_generation"] > expanded_generation
+    assert client.command("CONFIG", "SET", "tenantmem.prefixes", encoded) == "OK"
+
     tenant_a, tenant_b, tenant_binary = prefixes
     expect_error(
         "prefix-free",
         lambda: client.command("CONFIG", "SET", "tenantmem.prefixes", encode_prefixes([b"a", b"ab"])),
     )
     assert usage(client, tenant_a)[b"keys"] == 0
+
+    probe = tenant_a + b"activity-probe"
+    before = stats(client, tenant_a)
+    client.command("SET", probe, b"small")
+    created_bytes = client.command("MEMORY", "USAGE", probe)
+    after_create = stats(client, tenant_a)
+    assert after_create[b"memory_increase_bytes_total"] - before[b"memory_increase_bytes_total"] == created_bytes
+    assert after_create[b"key_count_increase_total"] - before[b"key_count_increase_total"] == 1
+    assert after_create[b"memory_change_events_total"] - before[b"memory_change_events_total"] == 1
+    old_bytes = created_bytes
+    client.command("APPEND", probe, b"x" * 4096)
+    new_bytes = client.command("MEMORY", "USAGE", probe)
+    after_grow = stats(client, tenant_a)
+    assert after_grow[b"memory_increase_bytes_total"] - after_create[b"memory_increase_bytes_total"] == new_bytes - old_bytes
+    assert after_grow[b"peak_bytes"] >= after_grow[b"bytes"]
+    assert after_grow[b"peak_keys"] >= after_grow[b"keys"]
+    client.command("DEL", probe)
+    after_delete = stats(client, tenant_a)
+    assert after_delete[b"memory_decrease_bytes_total"] - after_grow[b"memory_decrease_bytes_total"] == new_bytes
+    assert after_delete[b"key_count_decrease_total"] - after_grow[b"key_count_decrease_total"] == 1
+    assert after_delete[b"memory_change_events_total"] - after_grow[b"memory_change_events_total"] == 1
 
     client.command("SET", tenant_a + b"string", b"value")
     client.command("APPEND", tenant_a + b"string", b"-more")
@@ -238,12 +341,14 @@ def exercise_live_accounting(server: Server, prefixes: list[bytes]) -> None:
     assert_prefix_exact(client, tenant_a)
 
     events_before = status(client)[b"events"]
+    tenant_events_before = stats(client, tenant_a)[b"memory_change_events_total"]
     assert client.command("MULTI") == "OK"
     assert client.command("SET", tenant_a + b"transaction", "one") == "QUEUED"
     assert client.command("APPEND", tenant_a + b"transaction", "two") == "QUEUED"
     assert client.command("APPEND", tenant_a + b"transaction", "three") == "QUEUED"
     client.command("EXEC")
     assert status(client)[b"events"] - events_before == 1
+    assert stats(client, tenant_a)[b"memory_change_events_total"] - tenant_events_before == 1
 
     events_before = status(client)[b"events"]
     client.command(
@@ -310,9 +415,15 @@ def exercise_live_accounting(server: Server, prefixes: list[bytes]) -> None:
     client.command("SWAPDB", 2, 3)
     assert usage(client, tenant_a, 2)[b"keys"] == 1
     assert usage(client, tenant_a, 3)[b"keys"] == 0
+    flush_before = stats(client, tenant_a)
+    removed = usage(client, tenant_a, 2)
     client.command("SELECT", 2)
     client.command("FLUSHDB")
     assert usage(client, tenant_a, 2)[b"keys"] == 0
+    flush_after = stats(client, tenant_a)
+    assert flush_after[b"memory_decrease_bytes_total"] - flush_before[b"memory_decrease_bytes_total"] == removed[b"bytes"]
+    assert flush_after[b"key_count_decrease_total"] - flush_before[b"key_count_decrease_total"] == removed[b"keys"]
+    assert flush_after[b"memory_change_events_total"] == flush_before[b"memory_change_events_total"]
     client.command("SELECT", 0)
 
     client.command("SET", tenant_a + b"expires", "value", "PX", 20)
@@ -328,6 +439,45 @@ def exercise_live_accounting(server: Server, prefixes: list[bytes]) -> None:
     final_rows = client.command("TENANTMEM.LIST", rows[0], "COUNT", 2)
     assert final_rows[0] == 0
     assert len(final_rows[1]) == 1
+
+    resp2_contract = json.loads(
+        (Path(__file__).parent / "fixtures" / "scrape-resp2.json").read_text()
+    )
+    raw_page = client.command("TENANTMEM.SCRAPE", 0, "COUNT", 2)
+    assert isinstance(raw_page, list)
+    page = map_reply(raw_page)
+    assert sorted(key.decode() for key in page) == resp2_contract["scrape_fields"]
+    assert page[b"schema_version"] == resp2_contract["schema_version"]
+    assert page[b"next_cursor"] == 2
+    assert page[b"tenant_count"] == 3
+    assert all(isinstance(row, list) for row in page[b"tenants"])
+    assert len(scrape_tenants(page)) == 2
+    for tenant in scrape_tenants(page):
+        assert sorted(key.decode() for key in tenant) == resp2_contract["tenant_fields"]
+    final_page = scrape(client, page[b"next_cursor"], count=2, generation=page[b"generation"])
+    assert final_page[b"next_cursor"] == 0
+    assert len(scrape_tenants(final_page)) == 1
+    assert final_page[b"stats_epoch"] == page[b"stats_epoch"]
+    assert final_page[b"registry_hash"] == page[b"registry_hash"]
+    expect_error(
+        "registry generation changed",
+        lambda: scrape(client, 0, generation=page[b"generation"] + 1),
+    )
+    expect_error("COUNT must be between 1 and 1000", lambda: scrape(client, 0, count=0))
+    expect_error("invalid cursor", lambda: scrape(client, 1000))
+
+    resp3 = server.client(protocol=3)
+    resp3_page = scrape(resp3, 0, count=2)
+    resp3_contract = json.loads(
+        (Path(__file__).parent / "fixtures" / "scrape-resp3.json").read_text()
+    )
+    assert isinstance(resp3_page, dict)
+    assert sorted(key.decode() for key in resp3_page) == resp3_contract["scrape_fields"]
+    assert len(scrape_tenants(resp3_page)) == 2
+    assert all(isinstance(row, dict) for row in resp3_page[b"tenants"])
+    for tenant in scrape_tenants(resp3_page):
+        assert sorted(key.decode() for key in tenant) == resp3_contract["tenant_fields"]
+    resp3.close()
 
     expect_error(
         "tracked key count reaches zero",
@@ -351,6 +501,7 @@ def exercise_rdb_rebuild(executable: Path, module: Path, root: Path, prefixes: l
     client.command("HSET", tenant_b + b"persisted", "one", "1", "two", "2")
     expected_a = client.command("MEMORY", "USAGE", tenant_a + b"persisted")
     expected_b = client.command("MEMORY", "USAGE", tenant_b + b"persisted")
+    old_epoch = stats(client, tenant_a)[b"stats_epoch"]
     assert client.command("SAVE") == "OK"
     client.close()
     server.stop()
@@ -360,6 +511,13 @@ def exercise_rdb_rebuild(executable: Path, module: Path, root: Path, prefixes: l
     assert usage(client, tenant_a)[b"bytes"] == expected_a
     assert usage(client, tenant_b)[b"bytes"] == expected_b
     assert status(client)[b"state"] == "ready"
+    rebuilt = stats(client, tenant_a)
+    assert rebuilt[b"stats_epoch"] != old_epoch
+    assert rebuilt[b"peak_bytes"] == rebuilt[b"bytes"] == expected_a
+    assert rebuilt[b"peak_keys"] == rebuilt[b"keys"] == 1
+    assert rebuilt[b"memory_increase_bytes_total"] == 0
+    assert rebuilt[b"key_count_increase_total"] == 0
+    assert rebuilt[b"memory_change_events_total"] == 0
     client.close()
     server.stop()
 
@@ -382,6 +540,12 @@ def exercise_aof_rebuild(executable: Path, module: Path, root: Path, prefixes: l
     assert usage(client, tenant_a)[b"bytes"] == expected_a
     assert usage(client, tenant_b)[b"bytes"] == expected_b
     assert status(client)[b"state"] == "ready"
+    rebuilt_a = stats(client, tenant_a)
+    rebuilt_b = stats(client, tenant_b)
+    assert rebuilt_a[b"peak_bytes"] == expected_a
+    assert rebuilt_b[b"peak_bytes"] == expected_b
+    assert rebuilt_a[b"memory_change_events_total"] == 0, rebuilt_a
+    assert rebuilt_b[b"memory_change_events_total"] == 0, rebuilt_b
     client.close()
     server.stop()
 
@@ -407,6 +571,7 @@ def main() -> None:
     arguments = parser.parse_args()
     assert arguments.server.is_file(), arguments.server
     assert arguments.module.is_file(), arguments.module
+    validate_metric_manifest()
     prefixes = [b"tenant-a:", b"tenant-b:", b"\x00tenant-c:"]
     with tempfile.TemporaryDirectory(prefix="tenantmem-integration-") as temporary:
         root = Path(temporary)

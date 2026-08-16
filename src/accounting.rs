@@ -8,6 +8,63 @@ pub struct Counters {
     pub keys: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Activity {
+    pub peak_bytes: u64,
+    pub peak_keys: u64,
+    pub memory_increase_bytes_total: u64,
+    pub memory_decrease_bytes_total: u64,
+    pub key_count_increase_total: u64,
+    pub key_count_decrease_total: u64,
+    pub memory_change_events_total: u64,
+    pub accounting_errors_total: u64,
+}
+
+impl Activity {
+    pub fn observe_delta(
+        &mut self,
+        current: Counters,
+        old_bytes: u64,
+        new_bytes: u64,
+        old_exists: bool,
+        new_exists: bool,
+    ) {
+        if new_bytes >= old_bytes {
+            self.memory_increase_bytes_total = self
+                .memory_increase_bytes_total
+                .saturating_add(new_bytes - old_bytes);
+        } else {
+            self.memory_decrease_bytes_total = self
+                .memory_decrease_bytes_total
+                .saturating_add(old_bytes - new_bytes);
+        }
+        if new_exists && !old_exists {
+            self.key_count_increase_total = self.key_count_increase_total.saturating_add(1);
+        } else if old_exists && !new_exists {
+            self.key_count_decrease_total = self.key_count_decrease_total.saturating_add(1);
+        }
+        self.memory_change_events_total = self.memory_change_events_total.saturating_add(1);
+        self.refresh_peaks(current);
+    }
+
+    pub fn observe_clear(&mut self, current: Counters, removed: Counters) {
+        self.memory_decrease_bytes_total = self
+            .memory_decrease_bytes_total
+            .saturating_add(removed.bytes);
+        self.key_count_decrease_total = self.key_count_decrease_total.saturating_add(removed.keys);
+        self.refresh_peaks(current);
+    }
+
+    pub fn refresh_peaks(&mut self, current: Counters) {
+        self.peak_bytes = self.peak_bytes.max(current.bytes);
+        self.peak_keys = self.peak_keys.max(current.keys);
+    }
+
+    pub fn record_error(&mut self) {
+        self.accounting_errors_total = self.accounting_errors_total.saturating_add(1);
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Usage {
     pub total: Counters,
@@ -58,16 +115,17 @@ impl Usage {
         valid
     }
 
-    pub fn clear_db(&mut self, db: Option<i32>) -> bool {
+    pub fn clear_db(&mut self, db: Option<i32>) -> (Counters, bool) {
         let Some(db) = db else {
+            let removed = self.total;
             *self = Self::default();
-            return true;
+            return (removed, true);
         };
         let removed = if db == 0 {
             std::mem::take(&mut self.db0)
         } else {
             let Some(removed) = self.databases.remove(&db) else {
-                return true;
+                return (Counters::default(), true);
             };
             removed
         };
@@ -75,7 +133,7 @@ impl Usage {
         let keys_valid = self.total.keys >= removed.keys;
         self.total.bytes = self.total.bytes.saturating_sub(removed.bytes);
         self.total.keys = self.total.keys.saturating_sub(removed.keys);
-        bytes_valid && keys_valid
+        (removed, bytes_valid && keys_valid)
     }
 
     pub fn swap_db(&mut self, first: i32, second: i32) {
@@ -121,6 +179,14 @@ pub struct Tenant {
     pub prefix: Vec<u8>,
     pub live: Usage,
     pub staging: Usage,
+    pub activity: Activity,
+    pub generation: u64,
+}
+
+impl Tenant {
+    pub fn prefix_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&self.prefix)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,6 +244,8 @@ impl Registry {
                 {
                     tenant.live = previous.tenants[index].live.clone();
                     tenant.staging = previous.tenants[index].staging.clone();
+                    tenant.activity = previous.tenants[index].activity;
+                    tenant.generation = previous.tenants[index].generation;
                 }
             }
             for old in &previous.tenants {
@@ -304,9 +372,13 @@ mod tests {
     fn preserves_existing_usage_on_reconfiguration() {
         let mut old = Registry::parse(&config(&[b"a:", b"b:"]), None).unwrap();
         old.tenants[1].live.apply(0, 0, 128, false, true);
+        old.tenants[1].activity.memory_change_events_total = 7;
+        old.tenants[1].generation = 4;
         let updated = Registry::parse(&config(&[b"c:", b"b:"]), Some(&old)).unwrap();
         assert_eq!(updated.tenants[0].prefix, b"b:");
         assert_eq!(updated.tenants[0].live.total.bytes, 128);
+        assert_eq!(updated.tenants[0].activity.memory_change_events_total, 7);
+        assert_eq!(updated.tenants[0].generation, 4);
     }
 
     #[test]
@@ -324,8 +396,81 @@ mod tests {
         usage.swap_db(0, 3);
         assert_eq!(usage.get(Some(0)), Counters { bytes: 20, keys: 1 });
         assert_eq!(usage.get(Some(3)), Counters { bytes: 10, keys: 1 });
-        assert!(usage.clear_db(Some(0)));
+        assert!(usage.clear_db(Some(0)).1);
         assert_eq!(usage.total, Counters { bytes: 10, keys: 1 });
+    }
+
+    #[test]
+    fn activity_tracks_boundary_deltas_clears_and_peaks() {
+        let mut activity = Activity::default();
+        activity.observe_delta(
+            Counters {
+                bytes: 100,
+                keys: 1,
+            },
+            0,
+            100,
+            false,
+            true,
+        );
+        activity.observe_delta(
+            Counters {
+                bytes: 175,
+                keys: 1,
+            },
+            100,
+            175,
+            true,
+            true,
+        );
+        activity.observe_delta(
+            Counters {
+                bytes: 125,
+                keys: 1,
+            },
+            175,
+            125,
+            true,
+            true,
+        );
+        activity.observe_clear(
+            Counters::default(),
+            Counters {
+                bytes: 125,
+                keys: 1,
+            },
+        );
+
+        assert_eq!(activity.peak_bytes, 175);
+        assert_eq!(activity.peak_keys, 1);
+        assert_eq!(activity.memory_increase_bytes_total, 175);
+        assert_eq!(activity.memory_decrease_bytes_total, 175);
+        assert_eq!(activity.key_count_increase_total, 1);
+        assert_eq!(activity.key_count_decrease_total, 1);
+        assert_eq!(activity.memory_change_events_total, 3);
+    }
+
+    #[test]
+    fn activity_counters_saturate() {
+        let mut activity = Activity {
+            memory_increase_bytes_total: u64::MAX - 1,
+            memory_decrease_bytes_total: u64::MAX - 1,
+            key_count_increase_total: u64::MAX,
+            key_count_decrease_total: u64::MAX,
+            memory_change_events_total: u64::MAX,
+            accounting_errors_total: u64::MAX,
+            ..Activity::default()
+        };
+        activity.observe_delta(Counters::default(), 0, 10, false, true);
+        activity.observe_delta(Counters::default(), 10, 0, true, false);
+        activity.record_error();
+
+        assert_eq!(activity.memory_increase_bytes_total, u64::MAX);
+        assert_eq!(activity.memory_decrease_bytes_total, u64::MAX);
+        assert_eq!(activity.key_count_increase_total, u64::MAX);
+        assert_eq!(activity.key_count_decrease_total, u64::MAX);
+        assert_eq!(activity.memory_change_events_total, u64::MAX);
+        assert_eq!(activity.accounting_errors_total, u64::MAX);
     }
 
     proptest! {

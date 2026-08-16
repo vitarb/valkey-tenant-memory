@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "top_level_type": "map",
+  "map_encoding": "native",
+  "tenant_row_type": "map",
+  "scrape_fields": [
+    "discarded_drift_bytes_total",
+    "errors_total",
+    "events_total",
+    "generation",
+    "next_cursor",
+    "registry_hash",
+    "schema_version",
+    "state",
+    "stats_epoch",
+    "tenant_count",
+    "tenants",
+    "total_bytes",
+    "total_keys",
+    "unmatched_bytes",
+    "unmatched_keys"
+  ],
+  "tenant_fields": [
+    "accounting_errors_total",
+    "bytes",
+    "key_count_decrease_total",
+    "key_count_increase_total",
+    "keys",
+    "memory_change_events_total",
+    "memory_decrease_bytes_total",
+    "memory_increase_bytes_total",
+    "peak_bytes",
+    "peak_keys",
+    "prefix_b64",
+    "tenant_generation"
+  ]
+}

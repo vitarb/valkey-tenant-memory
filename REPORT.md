@@ -1,9 +1,12 @@
 # Tenant memory accounting evaluation
 
-Date: 2026-08-15
+Date: 2026-08-16
 
 Valkey core implementation: [`vitarb/valkey@ad0eb5abe`](https://github.com/vitarb/valkey/commit/ad0eb5abe),
-branch `agent/tenant-memory-delta`. No upstream pull request was opened.
+with final cleanup in
+[`4aaf7a516`](https://github.com/vitarb/valkey/commit/4aaf7a516) on branch
+[`valkey-tenant-memory`](https://github.com/vitarb/valkey/tree/valkey-tenant-memory).
+No upstream pull request was opened.
 
 ## Decision
 
@@ -73,6 +76,17 @@ that uncommon rehash is active.
 The production tenant module itself is not in the Valkey tree. Valkey contains
 only a generic test module and Tcl integration coverage for the new API.
 
+The final core cleanup keeps the public event unchanged while narrowing its
+implementation: a single key-delta listener count replaces a generalized
+per-event count array, and the fixed five-sample policy is private behind
+`objectComputeSizeForDelta()`. Testing also found an AOF-specific execution
+boundary issue. AOF replay invokes command procedures directly, so pending key
+deltas were previously finalized only after loading ended and could retain one
+snapshot per touched key for the duration of replay. Valkey now finalizes the
+delta after each replayed command, while the loading event is active. This
+keeps module activity counters from treating recovery as traffic and bounds
+temporary tracking state during large AOF loads.
+
 ## Standalone module behavior
 
 The registry accepts canonical unpadded base64url configuration while reporting
@@ -85,7 +99,9 @@ The reporting surface is:
 
 - `TENANTMEM.USAGE <prefix> [DB <id>|ALL]`
 - `TENANTMEM.UNMATCHED [DB <id>|ALL]`
+- `TENANTMEM.STATS <prefix>`
 - `TENANTMEM.LIST <cursor> [COUNT <n>] [DB <id>|ALL]`
+- `TENANTMEM.SCRAPE <cursor> [COUNT <n>] [GENERATION <expected>]`
 - `TENANTMEM.STATUS`
 - `INFO tenantmem_tenant_memory`
 - ACL category `@tenant-memory`
@@ -98,6 +114,20 @@ operator action.
 
 `state=ready`, `errors=0`, and (when proxies always prefix keys)
 `unmatched_keys=0` are the primary health invariants.
+
+The strengthened stats add per-tenant current bytes/keys, lifetime peaks,
+cumulative byte increases/decreases, key additions/removals, coalesced memory
+change events, and accounting errors. This intentionally does not add QPS,
+command, or byte-throughput tracking: those would either duplicate proxy
+telemetry or introduce much larger cardinality and hot-path state.
+
+The scrape API is versioned and pagination-safe. A random process
+`stats_epoch`, registry generation/hash, and per-tenant generation make process
+and tenant counter resets explicit. Prefixes are emitted as canonical
+unpadded-base64url strings. The documented Datadog tag is only
+`tenant_prefix_b64`; epoch and generation values are validation metadata, not
+tags. RESP2 and RESP3 wire shapes have golden fixtures, and
+`metrics-schema.json` is the machine-readable metric contract.
 
 ## Accuracy boundary
 
@@ -169,27 +199,59 @@ Raw final results are in
 `benchmarks/results-2026-08-15-final.json`; the benchmark generator and workload
 definitions are in `benchmarks/multitenant.py`.
 
+### Incremental cost of strengthened stats
+
+The activity counters add no keyspace scans, per-key records, strings, or maps
+to the write path. Each tenant gains eight fixed-width counters plus a
+generation, and RESP maps/base64 strings are built only when a reporting
+command runs.
+
+An additional paired benchmark compared this implementation directly with
+module commit `92d528a` on the same final server. Each current/prior pair ran
+adjacently, direction was balanced, and each workload had eight repetitions
+using the same 64-tenant Zipf workload, 128 clients, pipeline 16, five-second
+measurement, and two-second warmup.
+
+| Workload | Prior module RPS | Strengthened module RPS | Incremental change |
+|---|---:|---:|---:|
+| overwrite-heavy SET | 1,874,115 | 1,863,699 | -0.56% |
+| alternating SET/DEL churn | 2,419,916 | 2,447,246 | +1.13% |
+| mixed reads/writes/TTL | 1,741,328 | 1,743,336 | +0.12% |
+| hash/zset/list collections | 1,449,055 | 1,437,120 | -0.82% |
+
+This meets the predefined incremental budget: no more than one percentage
+point for normal workloads and two points for churn. The larger 64/1,024-prefix
+matrix continued to show that registry size is not a linear factor, but its
+cross-condition incremental medians were noisy and contradictory on this
+`powersave` host. The adjacent A/B result above is the appropriate measurement
+for the added stats cost. Raw data is in
+`benchmarks/results-2026-08-16-stats-paired.json`; the broader diagnostic run is
+in `benchmarks/results-2026-08-16-stats.json`.
+
 ## Validation
 
 Completed checks:
 
 - clean server build;
 - generic KeyMemoryDelta Tcl tests, including transaction/script/function
-  coalescing, stream consumer groups, `MOVE`, RDB loading, and rehash completed
-  by reads: 7/7;
+  coalescing, stream consumer groups, `MOVE`, RDB/AOF loading, and rehash
+  completed by reads: 8/8;
 - existing module hook regression tests: 29/29;
-- Rust unit and property tests: 7/7;
+- Rust unit and property tests: 13/13, including saturation, tenant generation,
+  load suppression, flush semantics, and error accounting;
 - standalone end-to-end suite covering binary prefixes, every core collection,
   hash-field and key expiry, rename, database move/swap/flush, pagination,
-  safe reconfiguration, `INFO`, RDB, AOF, and nonempty-load rejection;
+  safe reconfiguration, `INFO`, `STATS`, RESP2/RESP3 `SCRAPE`, registry-change
+  detection, exact activity deltas, RDB, AOF, and nonempty-load rejection;
 - deterministic 10,000-operation, 16-tenant mixed-type drift stress test;
-- full Valkey module API suite: 702 passed, 0 failed;
-- full Valkey general integration suite: 5,364 passed, 0 failed across all 170
+- full Valkey module API suite: 703 passed, 0 failed;
+- full Valkey general integration suite: 5,342 passed, 0 failed across all 170
   test groups;
 - full low-level suite: 604 passed, 2 intentionally skipped, and one unrelated
   host-specific `UtilTest.TestReclaimFilePageCache` failure (the kernel retained
   file cache after the test's reclaim request);
-- 80 final order-balanced performance runs with reporting reconciliation.
+- 244 order-balanced performance runs across the original, broad stats, and
+  paired incremental matrices, with reporting reconciliation.
 
 ## Recommendation and next steps
 
@@ -211,6 +273,23 @@ Before requesting upstream inclusion:
    policy fixed, plus representative persistence and replication settings;
 5. canary with periodic low-rate `SCAN` reconciliation as a monitor, not as the
    primary accounting path.
+
+For production telemetry, implement a small Datadog Agent check or OpenMetrics
+adapter against the documented `TENANTMEM.SCRAPE` contract. It should buffer a
+complete pagination cycle, verify epoch/generation/hash on every page, suppress
+tenant samples while state is not ready, and submit `_total` fields as
+monotonic counters. This collector is deliberately outside the current scope;
+no proxy changes are required.
+
+Pub/Sub can use a similarly conservative collector-side extension without
+changing this module. `PUBSUB CHANNELS`/`SHARDCHANNELS` expose active channel
+names, and `NUMSUB`/`SHARDNUMSUB` expose subscriber counts, so a collector can
+group those snapshots with the same prefix trie and publish per-tenant active
+channel/subscription gauges. The tradeoff is an explicit `O(active channels)`
+scrape on each node. Pattern subscriptions have only the global `NUMPAT` count,
+so they cannot be attributed safely; publish QPS/bytes would require hot-path
+instrumentation and should remain out of scope. The exact recommendation and
+suggested Datadog names are in `METRICS.md`.
 
 Possible later optimizations are configurable sampling depth, richer core
 allocation-delta instrumentation, and a compressed radix trie. None is required

@@ -5,10 +5,10 @@ per-prefix key-memory estimates for a shared, prefix-partitioned keyspace. It
 does not scan the keyspace on the request path or retain per-key state.
 
 The module requires the small `KeyMemoryDelta` server-event extension in
-[`vitarb/valkey` commit `ad0eb5abe`](https://github.com/vitarb/valkey/commit/ad0eb5abe)
-on branch `agent/tenant-memory-delta`. The extension reports a key's old and new
-sampled allocation once per execution unit. The module maps that delta to a
-tenant with a compact byte trie and updates in-memory counters.
+[`valkey-tenant-memory`](https://github.com/vitarb/valkey/tree/valkey-tenant-memory).
+The extension reports a key's old and new sampled allocation once per execution
+unit. The module maps that delta to a tenant with a compact byte trie and updates
+in-memory counters.
 
 ## Build
 
@@ -69,8 +69,21 @@ TENANTMEM.USAGE <raw-prefix> [DB <dbid>|ALL]
 TENANTMEM.UNMATCHED [DB <dbid>|ALL]
   => bytes <n> keys <n> state ready|loading|degraded
 
+TENANTMEM.STATS <raw-prefix>
+  => schema_version, stats_epoch, generation, registry_hash, state,
+     prefix_b64, tenant_generation, bytes, keys, peak_bytes, peak_keys,
+     memory_increase_bytes_total, memory_decrease_bytes_total,
+     key_count_increase_total, key_count_decrease_total,
+     memory_change_events_total, accounting_errors_total
+
 TENANTMEM.LIST <cursor> [COUNT 1..1000] [DB <dbid>|ALL]
   => <next-cursor> [[<raw-prefix>, <bytes>, <keys>], ...]
+
+TENANTMEM.SCRAPE <cursor> [COUNT 1..1000] [GENERATION <expected>]
+  => schema_version, stats_epoch, generation, registry_hash, state,
+     next_cursor, tenant_count, total_bytes, total_keys,
+     unmatched_bytes, unmatched_keys, events_total, errors_total,
+     discarded_drift_bytes_total, tenants [<tenant stats>, ...]
 
 TENANTMEM.STATUS
   => state, generation, registry_hash, tenants, bytes, keys,
@@ -80,6 +93,21 @@ TENANTMEM.STATUS
 
 `INFO tenantmem_tenant_memory` exposes fleet-friendly aggregate fields. The
 commands belong to the custom ACL category `@tenant-memory`.
+
+`TENANTMEM.SCRAPE` is the stable collector contract. It uses native maps in
+RESP3 and alternating field/value arrays in RESP2. Prefixes are represented as
+canonical `prefix_b64` strings, so a binary prefix is always safe as a metric
+tag. A collector should page with the first response's `generation`, buffer all
+pages, and publish tenant samples only after every page has the same
+`schema_version`, `stats_epoch`, `generation`, and `registry_hash`. The module
+returns `ERR registry generation changed` if the configured tenant set changes
+mid-scrape.
+
+See [METRICS.md](METRICS.md) and [metrics-schema.json](metrics-schema.json) for
+the exact Datadog/OpenMetrics names, types, tags, reset behavior, and collection
+algorithm. The existing Valkey Redis integration does not invoke custom module
+commands, so this contract expects a small custom Agent check or a separate
+OpenMetrics adapter; neither is part of this repository.
 
 Operationally, alert on any of the following:
 
@@ -104,6 +132,16 @@ and asynchronous replication loads are handled. During loading the state is
 Counters are deliberately not persisted separately. RDB and AOF recovery
 rebuild them from the keys loaded by Valkey, avoiding a second durable state
 that could diverge from the keyspace.
+
+Current `bytes`/`keys` gauges and lifetime peaks are rebuilt on load. Per-tenant
+activity counters measure live execution-boundary changes only: loading does
+not increment them, while `FLUSHDB`/`FLUSHALL` add the removed bytes and keys to
+the decrease counters without adding a memory-change event. Counters use
+saturating arithmetic. They reset when the module process restarts or a tenant
+is removed and later re-added; `stats_epoch` and `tenant_generation` make both
+reset cases explicit. Unchanged tenants retain their activity and tenant
+generation across absolute `CONFIG SET tenantmem.prefixes ...` updates. Setting
+the same absolute list is a no-op and does not advance the registry generation.
 
 ## Validate
 

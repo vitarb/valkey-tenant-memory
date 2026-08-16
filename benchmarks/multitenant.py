@@ -177,7 +177,7 @@ def validate_reporting(port: int, active_prefixes: list[bytes]) -> None:
     client.close()
 
 
-def summarize(results: list[dict], has_unpatched: bool) -> dict:
+def summarize(results: list[dict], has_unpatched: bool, has_baseline_module: bool) -> dict:
     summary: dict[str, dict] = {}
     groups = {(row["profile"], row["condition"]) for row in results}
     for profile, condition in sorted(groups):
@@ -189,13 +189,23 @@ def summarize(results: list[dict], has_unpatched: bool) -> dict:
             "rps_samples": [row["rps"] for row in rows],
         }
     for profile in PROFILE_PATTERNS:
-        baseline = summary[f"{profile}/unloaded"]["median_rps"]
+        baseline_row = summary.get(f"{profile}/unloaded")
         for condition in ("64-tenants", "1024-tenants"):
+            current_row = summary.get(f"{profile}/{condition}")
+            if current_row is None:
+                continue
+            if baseline_row is not None:
+                baseline = baseline_row["median_rps"]
+                current_row["rps_change_percent"] = (
+                    current_row["median_rps"] / baseline - 1
+                ) * 100
             value = summary[f"{profile}/{condition}"]["median_rps"]
-            summary[f"{profile}/{condition}"]["rps_change_percent"] = (value / baseline - 1) * 100
-        if has_unpatched:
+            if has_baseline_module and f"{profile}/{condition}-prior" in summary:
+                prior = summary[f"{profile}/{condition}-prior"]["median_rps"]
+                current_row["incremental_change_percent"] = (value / prior - 1) * 100
+        if has_unpatched and baseline_row is not None:
             unpatched = summary[f"{profile}/unpatched"]["median_rps"]
-            summary[f"{profile}/unloaded"]["core_change_percent"] = (baseline / unpatched - 1) * 100
+            baseline_row["core_change_percent"] = (baseline_row["median_rps"] / unpatched - 1) * 100
     return summary
 
 
@@ -204,6 +214,12 @@ def main() -> None:
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--benchmark", type=Path, required=True)
     parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("--baseline-module", type=Path)
+    parser.add_argument(
+        "--incremental-only",
+        action="store_true",
+        help="run adjacent current/prior 64-tenant pairs only",
+    )
     parser.add_argument("--baseline-server", type=Path)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--duration", type=int, default=5)
@@ -216,12 +232,34 @@ def main() -> None:
     active_prefixes = [f"tenant-{index:04d}:".encode() for index in range(64)]
     large_registry = [f"tenant-{index:04d}:".encode() for index in range(1024)]
     conditions = {
-        "unloaded": (arguments.server, None),
-        "64-tenants": (arguments.server, active_prefixes),
-        "1024-tenants": (arguments.server, large_registry),
+        "unloaded": (arguments.server, None, None),
+        "64-tenants": (arguments.server, arguments.module, active_prefixes),
+        "1024-tenants": (arguments.server, arguments.module, large_registry),
     }
+    if arguments.baseline_module:
+        conditions.update(
+            {
+                "64-tenants-prior": (
+                    arguments.server,
+                    arguments.baseline_module,
+                    active_prefixes,
+                ),
+                "1024-tenants-prior": (
+                    arguments.server,
+                    arguments.baseline_module,
+                    large_registry,
+                ),
+            }
+        )
+    if arguments.incremental_only:
+        if not arguments.baseline_module:
+            parser.error("--incremental-only requires --baseline-module")
+        conditions = {
+            "64-tenants": conditions["64-tenants"],
+            "64-tenants-prior": conditions["64-tenants-prior"],
+        }
     if arguments.baseline_server:
-        conditions = {"unpatched": (arguments.baseline_server, None), **conditions}
+        conditions = {"unpatched": (arguments.baseline_server, None, None), **conditions}
     results: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="tenantmem-benchmark-") as temporary:
         root = Path(temporary)
@@ -238,10 +276,10 @@ def main() -> None:
                 for condition in orders[repetition % len(orders)]:
                     run_directory = root / f"{profile}-{repetition}-{condition}"
                     run_directory.mkdir()
-                    executable, registry = conditions[condition]
+                    executable, module, registry = conditions[condition]
                     server = BenchServer(
                         executable,
-                        arguments.module,
+                        module or arguments.module,
                         run_directory,
                         arguments.server_cpu,
                         registry,
@@ -292,7 +330,11 @@ def main() -> None:
             "governor": Path(f"/sys/devices/system/cpu/cpu{arguments.server_cpu}/cpufreq/scaling_governor").read_text().strip(),
         },
         "results": results,
-        "summary": summarize(results, arguments.baseline_server is not None),
+        "summary": summarize(
+            results,
+            arguments.baseline_server is not None,
+            arguments.baseline_module is not None,
+        ),
     }
     rendered = json.dumps(output, indent=2, sort_keys=True)
     if arguments.output:

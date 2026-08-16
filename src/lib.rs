@@ -2,9 +2,10 @@ mod accounting;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use accounting::{Counters, Registry, Usage};
+use accounting::{Activity, Counters, Registry, Tenant, Usage};
 use valkey_module::alloc::ValkeyAlloc;
 use valkey_module::configuration::{
     register_string_configuration, ConfigurationContext, ConfigurationFlags,
@@ -17,6 +18,7 @@ use valkey_module::{
 
 const KEY_MEMORY_DELTA_EVENT_ID: u64 = 24;
 const EVENT_DATA_VERSION: u64 = 1;
+const SCRAPE_SCHEMA_VERSION: u64 = 1;
 
 #[repr(C)]
 struct KeyMemoryDelta {
@@ -64,6 +66,7 @@ struct Accounting {
     registry: Registry,
     unmatched_live: Usage,
     unmatched_staging: Usage,
+    stats_epoch: [u8; 16],
     generation: u64,
     events: u64,
     errors: u64,
@@ -81,6 +84,7 @@ impl Default for Accounting {
             registry: Registry::parse("", None).expect("empty registry is valid"),
             unmatched_live: Usage::default(),
             unmatched_staging: Usage::default(),
+            stats_epoch: [0; 16],
             generation: 0,
             events: 0,
             errors: 0,
@@ -109,7 +113,11 @@ impl Accounting {
         if self.loading || self.async_staging {
             return Err("tenant prefixes cannot be changed while data is loading");
         }
-        let candidate = Registry::parse(config, Some(&self.registry))?;
+        let mut candidate = Registry::parse(config, Some(&self.registry))?;
+        if candidate.canonical_config == self.registry.canonical_config {
+            return Ok(());
+        }
+        let next_generation = self.generation.saturating_add(1);
         let adds_prefix = candidate
             .tenants
             .iter()
@@ -121,6 +129,11 @@ impl Accounting {
                 "a tenant prefix can be added only when the unmatched tracked key count is zero",
             );
         }
+        for tenant in &mut candidate.tenants {
+            if self.registry.exact_index(&tenant.prefix).is_none() {
+                tenant.generation = next_generation;
+            }
+        }
         let discarded = self
             .registry
             .tenants
@@ -131,7 +144,7 @@ impl Accounting {
                     .saturating_add(old.staging.total.bytes)
             });
         self.registry = candidate;
-        self.generation = self.generation.saturating_add(1);
+        self.generation = next_generation;
         if discarded != 0 {
             self.discarded_drift_bytes = self.discarded_drift_bytes.saturating_add(discarded);
             self.record_error();
@@ -174,15 +187,37 @@ impl Accounting {
             )
         };
         self.events = self.events.saturating_add(1);
+        if !self.loading && valid {
+            if let Some(index) = tenant_index {
+                let tenant = &mut self.registry.tenants[index];
+                tenant.activity.observe_delta(
+                    tenant.live.total,
+                    delta.old_bytes,
+                    delta.new_bytes,
+                    delta.old_exists != 0,
+                    delta.new_exists != 0,
+                );
+            }
+        }
         if !valid {
+            if let Some(index) = tenant_index {
+                self.registry.tenants[index].activity.record_error();
+            }
             self.record_error();
         }
     }
 
     fn clear_live_db(&mut self, db: Option<i32>) {
-        let mut valid = self.unmatched_live.clear_db(db);
+        let (_, mut valid) = self.unmatched_live.clear_db(db);
         for tenant in &mut self.registry.tenants {
-            valid &= tenant.live.clear_db(db);
+            let (removed, tenant_valid) = tenant.live.clear_db(db);
+            valid &= tenant_valid;
+            if !self.loading {
+                tenant.activity.observe_clear(tenant.live.total, removed);
+            }
+            if !tenant_valid {
+                tenant.activity.record_error();
+            }
         }
         if !valid {
             self.record_error();
@@ -223,6 +258,7 @@ impl Accounting {
             return;
         }
         self.loading = false;
+        self.refresh_peaks();
         if !succeeded {
             self.record_error();
         }
@@ -250,7 +286,22 @@ impl Accounting {
         }
         self.async_staging = false;
         self.loading = false;
+        self.refresh_peaks();
         self.degraded = self.errors != self.async_errors_at_start;
+    }
+
+    fn refresh_peaks(&mut self) {
+        for tenant in &mut self.registry.tenants {
+            tenant.activity.refresh_peaks(tenant.live.total);
+        }
+    }
+
+    fn stats_epoch(&self) -> String {
+        let mut encoded = String::with_capacity(self.stats_epoch.len() * 2);
+        for byte in self.stats_epoch {
+            write!(encoded, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        encoded
     }
 
     fn total(&self) -> Counters {
@@ -277,9 +328,7 @@ fn prefixes_changed(
 ) -> Result<(), ValkeyError> {
     let config = value.lock(context).clone();
     let mut accounting = ACCOUNTING.lock(context);
-    accounting
-        .configure(&config)
-        .map_err(|message| ValkeyError::Str(message))
+    accounting.configure(&config).map_err(ValkeyError::Str)
 }
 
 extern "C" fn key_memory_delta_callback(
@@ -421,6 +470,15 @@ fn all_databases_empty(context: &Context) -> bool {
 }
 
 fn init(context: &Context, _args: &[ValkeyString]) -> Status {
+    let mut stats_epoch = [0_u8; 16];
+    unsafe {
+        raw::RedisModule_GetRandomBytes.expect("Valkey random byte API is required")(
+            stats_epoch.as_mut_ptr(),
+            stats_epoch.len(),
+        );
+    }
+    ACCOUNTING.lock(context).stats_epoch = stats_epoch;
+
     register_string_configuration(
         context,
         "prefixes",
@@ -526,6 +584,48 @@ fn usage_reply(counters: Counters, state: AccountingState) -> ValkeyValue {
     .into()
 }
 
+fn tenant_metrics(tenant: &Tenant) -> BTreeMap<&'static str, ValkeyValue> {
+    let Activity {
+        peak_bytes,
+        peak_keys,
+        memory_increase_bytes_total,
+        memory_decrease_bytes_total,
+        key_count_increase_total,
+        key_count_decrease_total,
+        memory_change_events_total,
+        accounting_errors_total,
+    } = tenant.activity;
+    BTreeMap::from([
+        ("prefix_b64", ValkeyValue::BulkString(tenant.prefix_b64())),
+        ("tenant_generation", integer(tenant.generation)),
+        ("bytes", integer(tenant.live.total.bytes)),
+        ("keys", integer(tenant.live.total.keys)),
+        ("peak_bytes", integer(peak_bytes)),
+        ("peak_keys", integer(peak_keys)),
+        (
+            "memory_increase_bytes_total",
+            integer(memory_increase_bytes_total),
+        ),
+        (
+            "memory_decrease_bytes_total",
+            integer(memory_decrease_bytes_total),
+        ),
+        (
+            "key_count_increase_total",
+            integer(key_count_increase_total),
+        ),
+        (
+            "key_count_decrease_total",
+            integer(key_count_decrease_total),
+        ),
+        (
+            "memory_change_events_total",
+            integer(memory_change_events_total),
+        ),
+        ("accounting_errors_total", integer(accounting_errors_total)),
+    ])
+}
+
 fn usage_command(context: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
     if args.len() != 2 && args.len() != 4 {
         return Err(ValkeyError::WrongArity);
@@ -552,6 +652,121 @@ fn unmatched_command(context: &Context, args: Vec<ValkeyString>) -> ValkeyResult
         accounting.unmatched_live.get(db),
         accounting.state(),
     ))
+}
+
+fn stats_command(context: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    if args.len() != 2 {
+        return Err(ValkeyError::WrongArity);
+    }
+    let accounting = ACCOUNTING.lock(context);
+    let index = accounting
+        .registry
+        .exact_index(args[1].as_slice())
+        .ok_or(ValkeyError::Str("ERR unknown tenant prefix"))?;
+    let mut reply = tenant_metrics(&accounting.registry.tenants[index]);
+    reply.insert("schema_version", integer(SCRAPE_SCHEMA_VERSION));
+    reply.insert(
+        "stats_epoch",
+        ValkeyValue::BulkString(accounting.stats_epoch()),
+    );
+    reply.insert("generation", integer(accounting.generation));
+    reply.insert(
+        "registry_hash",
+        ValkeyValue::BulkString(format!("{:016x}", accounting.registry.hash)),
+    );
+    reply.insert(
+        "state",
+        ValkeyValue::SimpleStringStatic(accounting.state().name()),
+    );
+    Ok(reply.into())
+}
+
+fn scrape_command(context: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    if args.len() < 2 {
+        return Err(ValkeyError::WrongArity);
+    }
+    let cursor = usize::try_from(args[1].parse_unsigned_integer()?)
+        .map_err(|_| ValkeyError::Str("ERR invalid cursor"))?;
+    let mut count = 100_usize;
+    let mut expected_generation = None;
+    let mut option = 2;
+    while option < args.len() {
+        if option + 1 >= args.len() {
+            return Err(ValkeyError::Str("ERR missing option value"));
+        }
+        if args[option].as_slice().eq_ignore_ascii_case(b"COUNT") {
+            count = usize::try_from(args[option + 1].parse_unsigned_integer()?)
+                .map_err(|_| ValkeyError::Str("ERR COUNT must be between 1 and 1000"))?;
+            if !(1..=1000).contains(&count) {
+                return Err(ValkeyError::Str("ERR COUNT must be between 1 and 1000"));
+            }
+        } else if args[option].as_slice().eq_ignore_ascii_case(b"GENERATION") {
+            expected_generation = Some(args[option + 1].parse_unsigned_integer()?);
+        } else {
+            return Err(ValkeyError::Str("ERR unknown option"));
+        }
+        option += 2;
+    }
+
+    let accounting = ACCOUNTING.lock(context);
+    if expected_generation.is_some_and(|expected| expected != accounting.generation) {
+        return Err(ValkeyError::Str("ERR registry generation changed"));
+    }
+    if cursor > accounting.registry.tenants.len() {
+        return Err(ValkeyError::Str("ERR invalid cursor"));
+    }
+    let end = cursor
+        .saturating_add(count)
+        .min(accounting.registry.tenants.len());
+    let next = if end == accounting.registry.tenants.len() {
+        0
+    } else {
+        end
+    };
+    let tenants = accounting.registry.tenants[cursor..end]
+        .iter()
+        .map(|tenant| tenant_metrics(tenant).into())
+        .collect();
+    let total = accounting.total();
+    Ok(BTreeMap::from([
+        ("schema_version", integer(SCRAPE_SCHEMA_VERSION)),
+        (
+            "stats_epoch",
+            ValkeyValue::BulkString(accounting.stats_epoch()),
+        ),
+        ("generation", integer(accounting.generation)),
+        (
+            "registry_hash",
+            ValkeyValue::BulkString(format!("{:016x}", accounting.registry.hash)),
+        ),
+        (
+            "state",
+            ValkeyValue::SimpleStringStatic(accounting.state().name()),
+        ),
+        ("next_cursor", integer(next as u64)),
+        (
+            "tenant_count",
+            integer(accounting.registry.tenants.len() as u64),
+        ),
+        ("total_bytes", integer(total.bytes)),
+        ("total_keys", integer(total.keys)),
+        (
+            "unmatched_bytes",
+            integer(accounting.unmatched_live.total.bytes),
+        ),
+        (
+            "unmatched_keys",
+            integer(accounting.unmatched_live.total.keys),
+        ),
+        ("events_total", integer(accounting.events)),
+        ("errors_total", integer(accounting.errors)),
+        (
+            "discarded_drift_bytes_total",
+            integer(accounting.discarded_drift_bytes),
+        ),
+        ("tenants", ValkeyValue::Array(tenants)),
+    ])
+    .into())
 }
 
 fn list_command(context: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
@@ -683,6 +898,8 @@ valkey_module! {
     commands: [
         ["tenantmem.usage", usage_command, "readonly fast", 0, 0, 0, "tenant-memory"],
         ["tenantmem.unmatched", unmatched_command, "readonly fast", 0, 0, 0, "tenant-memory"],
+        ["tenantmem.stats", stats_command, "readonly fast", 0, 0, 0, "tenant-memory"],
+        ["tenantmem.scrape", scrape_command, "readonly", 0, 0, 0, "tenant-memory"],
         ["tenantmem.list", list_command, "readonly", 0, 0, 0, "tenant-memory"],
         ["tenantmem.status", status_command, "readonly fast", 0, 0, 0, "tenant-memory"],
     ]
@@ -691,6 +908,18 @@ valkey_module! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn delta(old_bytes: u64, new_bytes: u64, old_exists: bool, new_exists: bool) -> KeyMemoryDelta {
+        KeyMemoryDelta {
+            version: EVENT_DATA_VERSION,
+            key: std::ptr::null_mut(),
+            old_bytes,
+            new_bytes,
+            dbnum: 0,
+            old_exists: i32::from(old_exists),
+            new_exists: i32::from(new_exists),
+        }
+    }
 
     #[test]
     fn adding_a_prefix_cannot_reclassify_existing_unmatched_keys() {
@@ -704,5 +933,89 @@ mod tests {
         );
         assert_eq!(accounting.registry.tenants.len(), 1);
         assert_eq!(accounting.unmatched_live.total.keys, 1);
+    }
+
+    #[test]
+    fn tenant_lifetime_and_registry_generations_are_stable() {
+        let mut accounting = Accounting::default();
+        accounting.configure("YTo,Yjo").unwrap();
+        let first_registry_generation = accounting.generation;
+        let a_generation = accounting.registry.tenants[0].generation;
+        let b_generation = accounting.registry.tenants[1].generation;
+
+        accounting.configure("YTo,Yjo").unwrap();
+        assert_eq!(accounting.generation, first_registry_generation);
+
+        accounting.configure("YTo,Yjo,Yzo").unwrap();
+        assert!(accounting.generation > first_registry_generation);
+        assert_eq!(accounting.registry.tenants[0].generation, a_generation);
+        assert_eq!(accounting.registry.tenants[1].generation, b_generation);
+        assert_eq!(
+            accounting.registry.tenants[2].generation,
+            accounting.generation
+        );
+
+        accounting.configure("Yjo,Yzo").unwrap();
+        accounting.configure("YTo,Yjo,Yzo").unwrap();
+        assert!(accounting.registry.tenants[0].generation > a_generation);
+    }
+
+    #[test]
+    fn loading_rebuilds_gauges_without_incrementing_activity() {
+        let mut accounting = Accounting::default();
+        accounting.configure("dGVuYW50Og").unwrap();
+        accounting.begin_loading();
+        accounting.apply_delta(b"tenant:key", &delta(0, 128, false, true));
+        accounting.finish_loading(true);
+
+        let tenant = &accounting.registry.tenants[0];
+        assert_eq!(
+            tenant.live.total,
+            Counters {
+                bytes: 128,
+                keys: 1
+            }
+        );
+        assert_eq!(tenant.activity.peak_bytes, 128);
+        assert_eq!(tenant.activity.peak_keys, 1);
+        assert_eq!(tenant.activity.memory_increase_bytes_total, 0);
+        assert_eq!(tenant.activity.key_count_increase_total, 0);
+        assert_eq!(tenant.activity.memory_change_events_total, 0);
+    }
+
+    #[test]
+    fn flush_updates_decrease_counters_without_counting_a_delta_event() {
+        let mut accounting = Accounting::default();
+        accounting.configure("dGVuYW50Og").unwrap();
+        accounting.apply_delta(b"tenant:key", &delta(0, 128, false, true));
+        accounting.clear_live_db(Some(0));
+
+        let tenant = &accounting.registry.tenants[0];
+        assert_eq!(tenant.live.total, Counters::default());
+        assert_eq!(tenant.activity.memory_decrease_bytes_total, 128);
+        assert_eq!(tenant.activity.key_count_decrease_total, 1);
+        assert_eq!(tenant.activity.memory_change_events_total, 1);
+    }
+
+    #[test]
+    fn invalid_delta_marks_global_and_tenant_accounting_degraded() {
+        let mut accounting = Accounting::default();
+        accounting.configure("dGVuYW50Og").unwrap();
+        accounting.apply_delta(b"tenant:key", &delta(64, 0, true, false));
+
+        assert_eq!(accounting.state(), AccountingState::Degraded);
+        assert_eq!(accounting.errors, 1);
+        assert_eq!(
+            accounting.registry.tenants[0]
+                .activity
+                .accounting_errors_total,
+            1
+        );
+        assert_eq!(
+            accounting.registry.tenants[0]
+                .activity
+                .memory_change_events_total,
+            0
+        );
     }
 }
