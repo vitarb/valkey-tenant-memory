@@ -77,29 +77,86 @@ Datadog references:
 - [OpenMetrics integration](https://docs.datadoghq.com/integrations/openmetrics/)
 - [Built-in Redis check source](https://github.com/DataDog/integrations-core/blob/master/redisdb/datadog_checks/redisdb/redisdb.py)
 
-## Optional Pub/Sub view
+## Default Pub/Sub view
 
 Pub/Sub is deliberately not part of the module's mutation-path accounting.
 Channels are not keys, are not persisted, and are not scoped by database. A
-useful per-tenant snapshot can instead be derived by the metrics collector at a
-lower cadence:
+useful per-tenant snapshot is instead derived by the metrics collector.
+Collectors implementing this contract enable Pub/Sub collection by default and
+allow it to be disabled explicitly:
 
-1. Read `PUBSUB CHANNELS` and `PUBSUB SHARDCHANNELS` once per backend.
-2. Classify each returned channel with the same prefix registry.
-3. Batch those names through `PUBSUB NUMSUB` and `PUBSUB SHARDNUMSUB`.
-4. Emit per-tenant gauges for active channel count and summed subscriptions,
-   using the existing `tenant_prefix_b64` tag. Suggested names are
-   `valkey.tenant_memory.pubsub.active_channels`,
-   `valkey.tenant_memory.pubsub.subscriptions`, and corresponding
-   `.shard_active_channels`/`.shard_subscriptions` names.
+```yaml
+collect_pubsub: true
+pubsub_interval_seconds: 60
+pubsub_numsub_batch_size: 1000
+pubsub_max_channels_per_kind: 10000
+```
 
-This is scrape-time `O(active channels)`, not a constant-time metric. It should
-remain opt-in, run less frequently than the memory scrape when channel counts
-are large, and execute on every relevant node because Pub/Sub introspection is
-node-local in a cluster. Pattern subscriptions cannot be assigned to tenants
-from Valkey's current introspection API: `PUBSUB NUMPAT` returns only one global
-unique-pattern count. Publish QPS and payload bytes would require command-path
-instrumentation and remain intentionally out of scope.
+Setting `collect_pubsub: false` is the opt-out. It must suppress all Pub/Sub
+commands without affecting `TENANTMEM.SCRAPE` or the tenant-memory metrics. A
+collector should always expose `collection_enabled`, including when disabled;
+when disabled, it should omit the other Pub/Sub series.
+
+An enabled collection cycle is:
+
+1. Obtain a complete, internally consistent `TENANTMEM.SCRAPE` and decode its
+   configured `prefix_b64` values for channel classification.
+2. Read `INFO stats`. Always publish its `pubsub_channels` and
+   `pubsubshard_channels` values as the observed channel gauges.
+3. Independently skip the regular or sharded walk when its observed count is
+   greater than `pubsub_max_channels_per_kind`. Increment
+   `collection_skipped_total`, set `collection_success` to zero, and omit only
+   the affected tenant gauges rather than publishing misleading zeroes.
+4. Read `PUBSUB CHANNELS` and `PUBSUB SHARDCHANNELS` for the kinds that passed
+   the guard.
+5. Classify each returned channel with the tenant prefix registry and batch
+   the names through `PUBSUB NUMSUB` or `PUBSUB SHARDNUMSUB`.
+6. Verify that the module registry generation is unchanged. Discard the
+   Pub/Sub sample and count an error if it changed during collection.
+7. Emit active-channel and summed-subscription gauges for every configured
+   tenant, including zeroes, plus unmatched gauges for names that violate the
+   prefix policy.
+
+The four tenant gauges have the existing `tenant_prefix_b64` tag:
+
+| Value | Datadog name | OpenMetrics name |
+|---|---|---|
+| regular active channels | `valkey.tenant_memory.pubsub.active_channels` | `valkey_tenant_memory_pubsub_active_channels` |
+| regular subscriptions | `valkey.tenant_memory.pubsub.subscriptions` | `valkey_tenant_memory_pubsub_subscriptions` |
+| sharded active channels | `valkey.tenant_memory.pubsub.shard_active_channels` | `valkey_tenant_memory_pubsub_shard_active_channels` |
+| sharded subscriptions | `valkey.tenant_memory.pubsub.shard_subscriptions` | `valkey_tenant_memory_pubsub_shard_subscriptions` |
+
+Collector health and node-local policy gauges have no tenant tag:
+
+| Value | Type | Datadog name | OpenMetrics name |
+|---|---|---|---|
+| enabled | gauge | `valkey.tenant_memory.pubsub.collection_enabled` | `valkey_tenant_memory_pubsub_collection_enabled` |
+| last cycle successful | gauge | `valkey.tenant_memory.pubsub.collection_success` | `valkey_tenant_memory_pubsub_collection_success` |
+| last cycle duration | gauge | `valkey.tenant_memory.pubsub.collection_duration_seconds` | `valkey_tenant_memory_pubsub_collection_duration_seconds` |
+| guarded kinds skipped | counter | `valkey.tenant_memory.pubsub.collection_skipped_total` | `valkey_tenant_memory_pubsub_collection_skipped_total` |
+| collection errors | counter | `valkey.tenant_memory.pubsub.collection_errors_total` | `valkey_tenant_memory_pubsub_collection_errors_total` |
+| observed regular channels | gauge | `valkey.tenant_memory.pubsub.observed_active_channels` | `valkey_tenant_memory_pubsub_observed_active_channels` |
+| observed sharded channels | gauge | `valkey.tenant_memory.pubsub.observed_shard_active_channels` | `valkey_tenant_memory_pubsub_observed_shard_active_channels` |
+| unmatched regular channels | gauge | `valkey.tenant_memory.pubsub.unmatched_active_channels` | `valkey_tenant_memory_pubsub_unmatched_active_channels` |
+| unmatched regular subscriptions | gauge | `valkey.tenant_memory.pubsub.unmatched_subscriptions` | `valkey_tenant_memory_pubsub_unmatched_subscriptions` |
+| unmatched sharded channels | gauge | `valkey.tenant_memory.pubsub.unmatched_shard_active_channels` | `valkey_tenant_memory_pubsub_unmatched_shard_active_channels` |
+| unmatched sharded subscriptions | gauge | `valkey.tenant_memory.pubsub.unmatched_shard_subscriptions` | `valkey_tenant_memory_pubsub_unmatched_shard_subscriptions` |
+
+`PUBSUB CHANNELS` and `PUBSUB SHARDCHANNELS` are `O(active channels)` and execute
+on Valkey's main command thread. Prefix matching, aggregation, and metric
+submission run in the collector process. The 60-second cadence and 10,000
+channel-per-kind guard are therefore part of the default contract. `NUMSUB`
+requests are bounded by the configured batch size, but the channel-list commands
+cannot be paginated.
+
+Collection must execute on every relevant node because Pub/Sub introspection is
+node-local in a cluster. Active-channel gauges represent node/channel
+memberships and must not be summed as a cluster-wide unique-channel count. Do
+not add channel names, registry generations, or epochs as tags. Pattern
+subscriptions cannot be assigned to tenants from Valkey's current introspection
+API: `PUBSUB NUMPAT` returns only one global unique-pattern count. Publish QPS
+and payload bytes would require command-path instrumentation and remain
+intentionally out of scope.
 
 Valkey references:
 

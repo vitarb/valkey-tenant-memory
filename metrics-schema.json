@@ -19,6 +19,151 @@
     "registry_hash",
     "tenant_generation"
   ],
+  "pubsub_collection": {
+    "schema_version": 1,
+    "enabled_by_default": true,
+    "config": {
+      "collect_pubsub": true,
+      "pubsub_interval_seconds": 60,
+      "pubsub_numsub_batch_size": 1000,
+      "pubsub_max_channels_per_kind": 10000
+    },
+    "preflight": {
+      "command": "INFO stats",
+      "channel_count_field": "pubsub_channels",
+      "shard_channel_count_field": "pubsubshard_channels"
+    },
+    "commands": [
+      "PUBSUB CHANNELS",
+      "PUBSUB NUMSUB <channel> [<channel> ...]",
+      "PUBSUB SHARDCHANNELS",
+      "PUBSUB SHARDNUMSUB <channel> [<channel> ...]"
+    ],
+    "scope": "node",
+    "tenant_tag": "tenant_prefix_b64",
+    "metrics": [
+      {
+        "scope": "collector",
+        "source": "collection_enabled",
+        "type": "gauge",
+        "unit": "state",
+        "datadog": "valkey.tenant_memory.pubsub.collection_enabled",
+        "openmetrics": "valkey_tenant_memory_pubsub_collection_enabled"
+      },
+      {
+        "scope": "collector",
+        "source": "collection_success",
+        "type": "gauge",
+        "unit": "state",
+        "datadog": "valkey.tenant_memory.pubsub.collection_success",
+        "openmetrics": "valkey_tenant_memory_pubsub_collection_success"
+      },
+      {
+        "scope": "collector",
+        "source": "collection_duration_seconds",
+        "type": "gauge",
+        "unit": "second",
+        "datadog": "valkey.tenant_memory.pubsub.collection_duration_seconds",
+        "openmetrics": "valkey_tenant_memory_pubsub_collection_duration_seconds"
+      },
+      {
+        "scope": "collector",
+        "source": "collection_skipped_total",
+        "type": "counter",
+        "unit": "collection",
+        "datadog": "valkey.tenant_memory.pubsub.collection_skipped_total",
+        "openmetrics": "valkey_tenant_memory_pubsub_collection_skipped_total"
+      },
+      {
+        "scope": "collector",
+        "source": "collection_errors_total",
+        "type": "counter",
+        "unit": "error",
+        "datadog": "valkey.tenant_memory.pubsub.collection_errors_total",
+        "openmetrics": "valkey_tenant_memory_pubsub_collection_errors_total"
+      },
+      {
+        "scope": "node",
+        "source": "observed_active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.observed_active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_observed_active_channels"
+      },
+      {
+        "scope": "node",
+        "source": "observed_shard_active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.observed_shard_active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_observed_shard_active_channels"
+      },
+      {
+        "scope": "node",
+        "source": "unmatched_active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.unmatched_active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_unmatched_active_channels"
+      },
+      {
+        "scope": "node",
+        "source": "unmatched_subscriptions",
+        "type": "gauge",
+        "unit": "subscription",
+        "datadog": "valkey.tenant_memory.pubsub.unmatched_subscriptions",
+        "openmetrics": "valkey_tenant_memory_pubsub_unmatched_subscriptions"
+      },
+      {
+        "scope": "node",
+        "source": "unmatched_shard_active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.unmatched_shard_active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_unmatched_shard_active_channels"
+      },
+      {
+        "scope": "node",
+        "source": "unmatched_shard_subscriptions",
+        "type": "gauge",
+        "unit": "subscription",
+        "datadog": "valkey.tenant_memory.pubsub.unmatched_shard_subscriptions",
+        "openmetrics": "valkey_tenant_memory_pubsub_unmatched_shard_subscriptions"
+      },
+      {
+        "scope": "tenant",
+        "source": "active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_active_channels"
+      },
+      {
+        "scope": "tenant",
+        "source": "subscriptions",
+        "type": "gauge",
+        "unit": "subscription",
+        "datadog": "valkey.tenant_memory.pubsub.subscriptions",
+        "openmetrics": "valkey_tenant_memory_pubsub_subscriptions"
+      },
+      {
+        "scope": "tenant",
+        "source": "shard_active_channels",
+        "type": "gauge",
+        "unit": "channel",
+        "datadog": "valkey.tenant_memory.pubsub.shard_active_channels",
+        "openmetrics": "valkey_tenant_memory_pubsub_shard_active_channels"
+      },
+      {
+        "scope": "tenant",
+        "source": "shard_subscriptions",
+        "type": "gauge",
+        "unit": "subscription",
+        "datadog": "valkey.tenant_memory.pubsub.shard_subscriptions",
+        "openmetrics": "valkey_tenant_memory_pubsub_shard_subscriptions"
+      }
+    ]
+  },
   "metrics": [
     {
       "scope": "global",

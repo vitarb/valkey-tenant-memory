@@ -109,6 +109,14 @@ algorithm. The existing Valkey Redis integration does not invoke custom module
 commands, so this contract expects a small custom Agent check or a separate
 OpenMetrics adapter; neither is part of this repository.
 
+The collector contract also enables per-tenant Pub/Sub channel and subscription
+gauges by default. That snapshot uses Valkey's built-in Pub/Sub introspection at
+a 60-second cadence, with `collect_pubsub: false` as an explicit opt-out and a
+default 10,000-channel-per-kind circuit breaker. The channel walk executes on
+Valkey's main command thread; prefix classification and metric submission run
+in the collector. Pub/Sub collection is independent from the constant-time
+tenant-memory reporting path.
+
 Operationally, alert on any of the following:
 
 - `state` is not `ready`;

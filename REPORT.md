@@ -281,15 +281,37 @@ tenant samples while state is not ready, and submit `_total` fields as
 monotonic counters. This collector is deliberately outside the current scope;
 no proxy changes are required.
 
-Pub/Sub can use a similarly conservative collector-side extension without
-changing this module. `PUBSUB CHANNELS`/`SHARDCHANNELS` expose active channel
-names, and `NUMSUB`/`SHARDNUMSUB` expose subscriber counts, so a collector can
-group those snapshots with the same prefix trie and publish per-tenant active
-channel/subscription gauges. The tradeoff is an explicit `O(active channels)`
-scrape on each node. Pattern subscriptions have only the global `NUMPAT` count,
-so they cannot be attributed safely; publish QPS/bytes would require hot-path
-instrumentation and should remain out of scope. The exact recommendation and
-suggested Datadog names are in `METRICS.md`.
+Pub/Sub uses a similarly conservative collector-side extension without
+changing this module. It is enabled by default, runs every 60 seconds, and has
+an explicit `collect_pubsub: false` opt-out. `PUBSUB CHANNELS`/`SHARDCHANNELS`
+expose active channel names, and batched `NUMSUB`/`SHARDNUMSUB` calls expose
+subscriber counts, so a collector can group those snapshots with the same
+prefix trie and publish per-tenant active-channel/subscription gauges. A cheap
+`INFO stats` preflight skips either kind above the default 10,000-channel guard.
+This keeps the unavoidable `O(active channels)` channel walk on Valkey's main
+command thread bounded while leaving tenant-memory scraping unaffected.
+
+An indicative loopback sweep on the benchmark host measured regular Pub/Sub
+introspection as follows. `NUMSUB` used 1,000-channel batches, so its total is
+spread across short commands; `CHANNELS` is one non-pageable command.
+
+| Active channels | `CHANNELS` | Batched `NUMSUB` total | Reply data |
+|---:|---:|---:|---:|
+| 1,000 | 0.44 ms | 0.88 ms | 43 KiB |
+| 10,000 | 4.11 ms | 9.30 ms | 430 KiB |
+| 100,000 | 45.34 ms | 105.72 ms | 4.3 MiB |
+
+This is a cardinality sweep rather than a production latency benchmark, but it
+supports default-on collection for the expected small channel sets and the
+preflight guard for pathological cases. Sharded channels require an equivalent
+additional walk when present.
+
+The collection contract includes node-local observed and unmatched gauges plus
+success, duration, skipped, and error telemetry. Pattern subscriptions have
+only the global `NUMPAT` count, so they cannot be attributed safely;
+publish QPS/bytes would require hot-path instrumentation and remains out of
+scope. The exact defaults, sequence, and Datadog/OpenMetrics names are in
+`METRICS.md` and `metrics-schema.json`.
 
 Possible later optimizations are configurable sampling depth, richer core
 allocation-delta instrumentation, and a compressed radix trie. None is required

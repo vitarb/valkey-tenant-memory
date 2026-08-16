@@ -204,6 +204,52 @@ def validate_metric_manifest() -> None:
             assert metric["datadog"].endswith("_total")
             assert metric["openmetrics"].endswith("_total")
 
+    pubsub = manifest["pubsub_collection"]
+    assert pubsub["schema_version"] == 1
+    assert pubsub["enabled_by_default"] is True
+    assert pubsub["config"] == {
+        "collect_pubsub": True,
+        "pubsub_interval_seconds": 60,
+        "pubsub_numsub_batch_size": 1000,
+        "pubsub_max_channels_per_kind": 10000,
+    }
+    assert pubsub["scope"] == "node"
+    assert pubsub["tenant_tag"] == manifest["tenant_tag"]
+    assert pubsub["preflight"] == {
+        "command": "INFO stats",
+        "channel_count_field": "pubsub_channels",
+        "shard_channel_count_field": "pubsubshard_channels",
+    }
+    required_pubsub_sources = {
+        "collection_enabled",
+        "collection_success",
+        "collection_duration_seconds",
+        "collection_skipped_total",
+        "collection_errors_total",
+        "observed_active_channels",
+        "observed_shard_active_channels",
+        "unmatched_active_channels",
+        "unmatched_subscriptions",
+        "unmatched_shard_active_channels",
+        "unmatched_shard_subscriptions",
+        "active_channels",
+        "subscriptions",
+        "shard_active_channels",
+        "shard_subscriptions",
+    }
+    assert {metric["source"] for metric in pubsub["metrics"]} == required_pubsub_sources
+    all_metrics = [*manifest["metrics"], *pubsub["metrics"]]
+    assert len({metric["datadog"] for metric in all_metrics}) == len(all_metrics)
+    assert len({metric["openmetrics"] for metric in all_metrics}) == len(all_metrics)
+    for metric in pubsub["metrics"]:
+        assert metric["scope"] in {"collector", "node", "tenant"}
+        assert metric["datadog"].startswith("valkey.tenant_memory.pubsub.")
+        assert metric["openmetrics"].startswith("valkey_tenant_memory_pubsub_")
+        if metric["type"] == "counter":
+            assert metric["source"].endswith("_total")
+            assert metric["datadog"].endswith("_total")
+            assert metric["openmetrics"].endswith("_total")
+
 
 def usage(client: Client, prefix: bytes, db: int | str = "ALL") -> dict[bytes, object]:
     return map_reply(client.command("TENANTMEM.USAGE", prefix, "DB", db))
